@@ -1,0 +1,9 @@
+# eseguibili / binaries
+/rubrica
+/passi/passo[1-9]
+*.exe
+*.o
+*.obj
+
+# file della rubrica / phone book data files
+*.rub
