@@ -1,0 +1,426 @@
+/*
+ * rubrica.c - Una rubrica telefonica in C con interfaccia a caratteri
+ *             in stile DOS: menu, finestre, tasti freccia.
+ *
+ * Linux/macOS:   gcc -std=c99 -Wall -Wextra -o rubrica rubrica.c
+ * Windows MinGW: gcc -std=c99 -Wall -Wextra -o rubrica.exe rubrica.c
+ * Windows MSVC:  cl /utf-8 rubrica.c
+ * Uso:           ./rubrica amici.rub
+ */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <ctype.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <conio.h>
+#include <io.h>
+#else
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
+
+#define LUNGHEZZA_NOME 32      /* 31 caratteri + terminatore */
+#define LUNGHEZZA_TELEFONO 20  /* 19 caratteri + terminatore */
+#define CAPACITA_INIZIALE 8
+#define VERSIONE_FORMATO 1u
+
+/* ====================================================================
+ * PARTE 1 - La rubrica: dati e operazioni, senza input ne' output
+ * ==================================================================== */
+
+typedef struct {
+    char nome[LUNGHEZZA_NOME];
+    char cognome[LUNGHEZZA_NOME];
+    char telefono[LUNGHEZZA_TELEFONO];
+} Contatto;
+
+typedef struct {
+    Contatto *contatti;   /* array dinamico, ordinato per (cognome, nome) */
+    size_t numero;        /* contatti presenti */
+    size_t capacita;      /* posti allocati */
+    const char *percorso; /* file su disco */
+    bool modificata;      /* ci sono modifiche non salvate */
+} Rubrica;
+
+static void rubrica_inizializza(Rubrica *r, const char *percorso) {
+    r->contatti = NULL;
+    r->numero = 0;
+    r->capacita = 0;
+    r->percorso = percorso;
+    r->modificata = false;
+}
+
+static void rubrica_libera(Rubrica *r) {
+    free(r->contatti);
+    r->contatti = NULL;
+    r->numero = 0;
+    r->capacita = 0;
+}
+
+/* ====================================================================
+ * PARTE 2 - Il terminale: l'unica parte che dipende dal sistema
+ * ==================================================================== */
+
+enum {
+    TASTO_SU = 1000,
+    TASTO_GIU,
+    TASTO_PAGSU,
+    TASTO_PAGGIU,
+    TASTO_HOME,
+    TASTO_FINE,
+    TASTO_CANC,
+    TASTO_INVIO,
+    TASTO_ESC,
+    TASTO_BACKSPACE,
+    TASTO_TAB,
+    TASTO_CHIUSO,  /* la tastiera non c'e' piu' (terminale chiuso) */
+    TASTO_NESSUNO  /* sequenza non riconosciuta: da ignorare */
+};
+
+static bool g_tui_attiva = false;
+static bool g_input_chiuso = false;
+static int g_righe = 25;
+static int g_colonne = 80;
+
+#ifdef _WIN32
+
+static DWORD g_modo_uscita;
+static DWORD g_modo_ingresso;
+static UINT g_codepage;
+
+static bool terminale_interattivo(void) {
+    return _isatty(_fileno(stdin)) && _isatty(_fileno(stdout));
+}
+
+static void terminale_modo_grezzo(bool attiva) {
+    HANDLE uscita = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE ingresso = GetStdHandle(STD_INPUT_HANDLE);
+    if (attiva) {
+        GetConsoleMode(uscita, &g_modo_uscita);
+        GetConsoleMode(ingresso, &g_modo_ingresso);
+        /* Senza ENABLE_PROCESSED_INPUT (0x0001) Ctrl+C e' un tasto. */
+        SetConsoleMode(ingresso, g_modo_ingresso & ~(DWORD)0x0001);
+        g_codepage = GetConsoleOutputCP();
+        /* 0x0004 = ENABLE_VIRTUAL_TERMINAL_PROCESSING: sequenze ANSI */
+        SetConsoleMode(uscita, g_modo_uscita | 0x0004);
+        SetConsoleOutputCP(65001); /* UTF-8, per le cornici */
+    } else {
+        SetConsoleMode(uscita, g_modo_uscita);
+        SetConsoleMode(ingresso, g_modo_ingresso);
+        SetConsoleOutputCP(g_codepage);
+    }
+}
+
+static void terminale_dimensioni(void) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    HANDLE uscita = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (GetConsoleScreenBufferInfo(uscita, &info)) {
+        g_righe = info.srWindow.Bottom - info.srWindow.Top + 1;
+        g_colonne = info.srWindow.Right - info.srWindow.Left + 1;
+    }
+}
+
+static int leggi_tasto(void) {
+    int c = _getch();
+    if (c == 0 || c == 0xE0) { /* tasto speciale: segue un altro codice */
+        switch (_getch()) {
+        case 72: return TASTO_SU;
+        case 80: return TASTO_GIU;
+        case 73: return TASTO_PAGSU;
+        case 81: return TASTO_PAGGIU;
+        case 71: return TASTO_HOME;
+        case 79: return TASTO_FINE;
+        case 83: return TASTO_CANC;
+        default: return TASTO_NESSUNO;
+        }
+    }
+    switch (c) {
+    case 13: return TASTO_INVIO;
+    case 27: return TASTO_ESC;
+    case 3:  return TASTO_ESC; /* Ctrl+C */
+    case 8:  return TASTO_BACKSPACE;
+    case 9:  return TASTO_TAB;
+    default: return c;
+    }
+}
+
+#else /* Linux, macOS e gli altri sistemi POSIX */
+
+static struct termios g_termios_originale;
+
+static bool terminale_interattivo(void) {
+    return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+}
+
+static void terminale_modo_grezzo(bool attiva) {
+    if (attiva) {
+        tcgetattr(STDIN_FILENO, &g_termios_originale);
+        struct termios grezzo = g_termios_originale;
+        /* Niente eco, niente attesa dell'Invio, Ctrl+C come tasto. */
+        grezzo.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG | IEXTEN);
+        grezzo.c_iflag &= ~(tcflag_t)(IXON);
+        grezzo.c_cc[VMIN] = 1;
+        grezzo.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &grezzo);
+    } else {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_termios_originale);
+    }
+}
+
+static void terminale_dimensioni(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+        ws.ws_row > 0 && ws.ws_col > 0) {
+        g_righe = ws.ws_row;
+        g_colonne = ws.ws_col;
+    }
+}
+
+/* Legge un byte. attesa < 0: aspetta per sempre; altrimenti decimi di s. */
+static int leggi_byte(int attesa) {
+    struct termios t;
+    tcgetattr(STDIN_FILENO, &t);
+    t.c_cc[VMIN] = attesa < 0 ? 1 : 0;
+    t.c_cc[VTIME] = attesa < 0 ? 0 : (cc_t)attesa;
+    tcsetattr(STDIN_FILENO, TCSANOW, &t);
+
+    unsigned char c;
+    return read(STDIN_FILENO, &c, 1) == 1 ? c : -1;
+}
+
+/*
+ * I tasti speciali arrivano come sequenze che iniziano con ESC:
+ * freccia su = ESC [ A, PagGiu = ESC [ 6 ~, e cosi' via. Un ESC
+ * non seguito da nulla entro un decimo di secondo e' il tasto Esc.
+ */
+static int leggi_tasto(void) {
+    int c = leggi_byte(-1);
+    if (c < 0) {
+        g_input_chiuso = true;
+        return TASTO_CHIUSO;
+    }
+    if (c == 27) {
+        int c1 = leggi_byte(1);
+        if (c1 < 0) {
+            return TASTO_ESC;
+        }
+        if (c1 != '[' && c1 != 'O') {
+            return TASTO_NESSUNO;
+        }
+        int c2 = leggi_byte(1);
+        if (c2 >= '0' && c2 <= '9') {
+            int numero = c2 - '0';
+            int c3;
+            while ((c3 = leggi_byte(1)) >= '0' && c3 <= '9') {
+                numero = numero * 10 + (c3 - '0');
+            }
+            while (c3 >= 0 && c3 != '~' && !isalpha(c3)) {
+                c3 = leggi_byte(1); /* scarta eventuali modificatori */
+            }
+            switch (numero) {
+            case 1: case 7: return TASTO_HOME;
+            case 4: case 8: return TASTO_FINE;
+            case 3: return TASTO_CANC;
+            case 5: return TASTO_PAGSU;
+            case 6: return TASTO_PAGGIU;
+            default: return TASTO_NESSUNO;
+            }
+        }
+        switch (c2) {
+        case 'A': return TASTO_SU;
+        case 'B': return TASTO_GIU;
+        case 'H': return TASTO_HOME;
+        case 'F': return TASTO_FINE;
+        default: return TASTO_NESSUNO;
+        }
+    }
+    switch (c) {
+    case '\r': case '\n': return TASTO_INVIO;
+    case 127: case 8: return TASTO_BACKSPACE;
+    case '\t': return TASTO_TAB;
+    case 3: return TASTO_ESC; /* Ctrl+C */
+    default: return c;
+    }
+}
+
+#endif
+
+static void tui_ferma(void) {
+    if (!g_tui_attiva) {
+        return;
+    }
+    /* Colori normali, cursore visibile, ritorno allo schermo di prima. */
+    printf("\x1b[0m\x1b[?25h\x1b[?1049l");
+    fflush(stdout);
+    terminale_modo_grezzo(false);
+    g_tui_attiva = false;
+}
+
+static void tui_avvia(void) {
+    terminale_modo_grezzo(true);
+    g_tui_attiva = true;
+    atexit(tui_ferma);
+    /* Schermo alternativo (come gli editor) e cursore nascosto. */
+    printf("\x1b[?1049h\x1b[?25l");
+}
+
+/* ====================================================================
+ * PARTE 3 - Disegno: colori, cornici, finestre
+ * ==================================================================== */
+
+/* Codici colore ANSI: testo 30-37 (90-97 chiari), sfondo 40-47. */
+enum {
+    NERO = 30, ROSSO = 31, VERDE = 32, GIALLO = 33,
+    BLU = 34, MAGENTA = 35, CIANO = 36, GRIGIO = 37,
+    GIALLO_CHIARO = 93, BIANCO = 97
+};
+#define SFONDO(colore) ((colore) + 10)
+
+static void vai(int riga, int colonna) {
+    printf("\x1b[%d;%dH", riga, colonna);
+}
+
+static void colore(int testo, int sfondo) {
+    printf("\x1b[0;%d;%dm", testo, sfondo);
+}
+
+static void ripeti(const char *s, int volte) {
+    for (int i = 0; i < volte; i++) {
+        fputs(s, stdout);
+    }
+}
+
+/* Colonne occupate a schermo: i byte di continuazione UTF-8 non contano. */
+static int larghezza_testo(const char *s) {
+    int n = 0;
+    for (; *s != '\0'; s++) {
+        if (((unsigned char)*s & 0xC0) != 0x80) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Scrive 's' in esattamente 'larghezza' colonne: tronca o riempie. */
+static void scrivi_largo(const char *s, int larghezza) {
+    int colonne = 0;
+    while (*s != '\0') {
+        bool inizio = ((unsigned char)*s & 0xC0) != 0x80;
+        if (inizio && colonne == larghezza) {
+            break;
+        }
+        if (inizio) {
+            colonne++;
+        }
+        putchar(*s);
+        s++;
+    }
+    ripeti(" ", larghezza - colonne);
+}
+
+/*
+ * Finestra con cornice doppia, titolo e ombra. (riga, colonna) e'
+ * l'angolo in alto a sinistra, 'alt' e 'larg' comprendono la cornice.
+ */
+static void finestra(int riga, int colonna, int alt, int larg,
+                     const char *titolo, int testo, int sfondo) {
+    colore(testo, sfondo);
+    vai(riga, colonna);
+    fputs("╔", stdout);
+    ripeti("═", larg - 2);
+    fputs("╗", stdout);
+    for (int i = 1; i < alt - 1; i++) {
+        vai(riga + i, colonna);
+        fputs("║", stdout);
+        ripeti(" ", larg - 2);
+        fputs("║", stdout);
+    }
+    vai(riga + alt - 1, colonna);
+    fputs("╚", stdout);
+    ripeti("═", larg - 2);
+    fputs("╝", stdout);
+
+    if (titolo != NULL) {
+        int lung = larghezza_testo(titolo) + 2;
+        vai(riga, colonna + (larg - lung) / 2);
+        printf(" %s ", titolo);
+    }
+
+    /* Ombra: due colonne a destra e una riga sotto, spostate di uno. */
+    colore(NERO, SFONDO(NERO));
+    for (int i = 1; i < alt; i++) {
+        vai(riga + i, colonna + larg);
+        fputs("  ", stdout);
+    }
+    vai(riga + alt, colonna + 2);
+    ripeti(" ", larg);
+    colore(testo, sfondo);
+}
+
+static void barra_stato(const char *testo) {
+    colore(NERO, SFONDO(GRIGIO));
+    vai(g_righe, 1);
+    putchar(' ');
+    scrivi_largo(testo, g_colonne - 1);
+}
+
+/* Sfondo a retino, barra del titolo in alto e barra di stato in basso. */
+static void scrivania(const Rubrica *r, const char *stato) {
+    terminale_dimensioni();
+
+    char destra[64];
+    sprintf(destra, "%lu contatti ", (unsigned long)r->numero);
+    int larg_destra = larghezza_testo(destra);
+
+    colore(NERO, SFONDO(GRIGIO));
+    vai(1, 1);
+    fputs(" RUBRICA TELEFONICA ", stdout);
+    colore(ROSSO, SFONDO(GRIGIO));
+    fputs(r->modificata ? "* " : "  ", stdout);
+    colore(NERO, SFONDO(GRIGIO));
+    scrivi_largo(r->percorso, g_colonne - 22 - larg_destra);
+    fputs(destra, stdout);
+
+    colore(BLU, SFONDO(GRIGIO));
+    for (int riga = 2; riga < g_righe; riga++) {
+        vai(riga, 1);
+        ripeti("░", g_colonne);
+    }
+    barra_stato(stato);
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 2) {
+        fprintf(stderr, "Uso: %s <file della rubrica>\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (!terminale_interattivo()) {
+        fprintf(stderr, "Errore: serve un terminale interattivo.\n");
+        return EXIT_FAILURE;
+    }
+
+    Rubrica rubrica;
+    rubrica_inizializza(&rubrica, argv[1]);
+
+    tui_avvia();
+    scrivania(&rubrica, "Premi un tasto per uscire");
+    finestra(g_righe / 2 - 2, (g_colonne - 40) / 2 + 1, 5, 40, "Rubrica",
+             NERO, SFONDO(GRIGIO));
+    vai(g_righe / 2, (g_colonne - 40) / 2 + 9);
+    fputs("La scrivania funziona.", stdout);
+    fflush(stdout);
+    leggi_tasto();
+    tui_ferma();
+
+    rubrica_libera(&rubrica);
+    return EXIT_SUCCESS;
+}
