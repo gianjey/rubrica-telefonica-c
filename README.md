@@ -1,4 +1,4 @@
-# Rubrica telefonica in C
+# Phone book in C
 
 **English** · [Italiano](README.it.md)
 
