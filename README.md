@@ -141,3 +141,7 @@ make && python3 tools/cattura.py ./rubrica docs/img
 ## Author
 
 Gianluca Moroni — [gianjey.it](https://gianjey.it)
+
+## License
+
+Released under the [MIT License](LICENSE).

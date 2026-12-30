@@ -139,3 +139,7 @@ make && python3 tools/cattura.py ./rubrica docs/img
 ## Autore
 
 Gianluca Moroni — [gianjey.it](https://gianjey.it)
+
+## Licenza
+
+Distribuito con [licenza MIT](LICENSE).
